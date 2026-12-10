@@ -1,0 +1,10 @@
+fastapi
+uvicorn
+ollama
+python-dotenv
+pydantic
+langchain
+langchain-ollama
+langgraph
+langchain-community
+chromadb
