@@ -8,99 +8,133 @@ class KubernetesService:
     def __init__(self):
         try:
             config.load_kube_config()
-
             self.v1 = client.CoreV1Api()
-
-            print("Connected to Kubernetes cluster successfully.")
+            print("Connected to Kubernetes successfully.")
 
         except ConfigException as error:
-            raise RuntimeError(
-                f"Kubernetes configuration error: {error}"
-            )
+            raise RuntimeError(f"Kubeconfig error: {error}")
 
-    def get_pods(self, namespace: str):
+    def get_pods(self, namespace):
+
         try:
             pods = self.v1.list_namespaced_pod(namespace)
 
-            pod_details = []
+            results = []
 
             for pod in pods.items:
-                pod_details.append({
+
+                container_statuses = []
+
+                for container in pod.status.container_statuses or []:
+                    state = container.state
+
+                    waiting_reason = (
+                        state.waiting.reason
+                        if state.waiting else None
+                    )
+
+                    terminated_reason = (
+                        state.terminated.reason
+                        if state.terminated else None
+                    )
+
+                    container_statuses.append({
+                        "name": container.name,
+                        "ready": container.ready,
+                        "restart_count": container.restart_count,
+                        "waiting_reason": waiting_reason,
+                        "terminated_reason": terminated_reason
+                    })
+
+                results.append({
                     "name": pod.metadata.name,
                     "namespace": pod.metadata.namespace,
                     "status": pod.status.phase,
                     "node": pod.spec.node_name,
-                    "pod_ip": pod.status.pod_ip
+                    "pod_ip": pod.status.pod_ip,
+                    "containers": container_statuses
                 })
 
-            return pod_details
+            return results
 
         except client.exceptions.ApiException as error:
-            return {
-                "error": f"Failed to retrieve pods: {error.reason}"
-            }
+            return {"error": error.reason}
 
-    def get_pod_logs(self, namespace: str, pod_name: str):
+    def get_pod_logs(self, namespace, pod_name, container=None,
+                     previous=False):
+
         try:
-            logs = self.v1.read_namespaced_pod_log(
+            return self.v1.read_namespaced_pod_log(
                 name=pod_name,
                 namespace=namespace,
-                tail_lines=200
+                container=container,
+                tail_lines=200,
+                previous=previous
             )
 
-            return logs
-
         except client.exceptions.ApiException as error:
-            return f"Failed to retrieve pod logs: {error.reason}"
+            return f"Log retrieval failed: {error.reason}"
 
-    def get_pod_events(self, namespace: str, pod_name: str):
+    def get_pod_events(self, namespace, pod_name):
+
         try:
             events = self.v1.list_namespaced_event(
                 namespace=namespace,
                 field_selector=f"involvedObject.name={pod_name}"
             )
 
-            event_details = []
-
-            for event in events.items:
-                event_details.append({
+            return [
+                {
                     "type": event.type,
                     "reason": event.reason,
                     "message": event.message,
                     "count": event.count,
-                    "last_timestamp": str(event.last_timestamp)
-                })
-
-            return event_details
+                    "last_timestamp": str(
+                        event.last_timestamp or event.event_time
+                    )
+                }
+                for event in events.items
+            ]
 
         except client.exceptions.ApiException as error:
-            return [{
-                "error": f"Failed to retrieve events: {error.reason}"
-            }]
+            return [{"error": error.reason}]
 
-    def investigate_pod(self, namespace: str, pod_name: str):
+    def investigate_pod(self, namespace, pod_name):
 
         pods = self.get_pods(namespace)
 
-        if isinstance(pods, dict) and "error" in pods:
+        if isinstance(pods, dict):
             return pods
 
-        pod_details = next(
-            (pod for pod in pods if pod["name"] == pod_name),
+        pod = next(
+            (p for p in pods if p["name"] == pod_name),
             None
         )
 
-        if not pod_details:
-            return {
-                "error": f"Pod {pod_name} not found in namespace {namespace}"
-            }
+        if not pod:
+            return {"error": f"Pod {pod_name} not found"}
 
-        logs = self.get_pod_logs(namespace, pod_name)
+        logs = {}
+        previous_logs = {}
+
+        for container in pod["containers"]:
+
+            name = container["name"]
+
+            logs[name] = self.get_pod_logs(
+                namespace, pod_name, name
+            )
+
+            if container["restart_count"] > 0:
+                previous_logs[name] = self.get_pod_logs(
+                    namespace, pod_name, name, previous=True
+                )
 
         events = self.get_pod_events(namespace, pod_name)
 
         return {
-            "pod_details": pod_details,
+            "pod_details": pod,
             "logs": logs,
+            "previous_logs": previous_logs,
             "events": events
         }
